@@ -69,12 +69,45 @@ function hslToRgb(h: number, s: number, l: number): [number, number, number] {
  *  - 'area' large surfaces (gradient bands, bitmaps): darken continuously so the
  *           colour scale keeps its order and white text/barbs stay readable on it
  */
-type Mode = 'text' | 'fill' | 'area';
+export type Mode = 'text' | 'fill' | 'area';
+
+/*
+ * Darkness: 100 = the deepest look (default), lower values lift every surface we darken
+ * (backgrounds, night shading, bands, Compare panel) towards a softer charcoal. Lightness is
+ * lifted with l' = lift + l·(1 − lift), so the order of surfaces (night darker than day) stays.
+ * Text and kept data colours are untouched, so contrast stays high on lighter surfaces.
+ */
+const MAX_LIFT = 0.18;
+let lift = 0;
+
+const liftL = (l: number) => lift + l * (1 - lift);
+
+function liftRgb(rgb: [number, number, number]): [number, number, number] {
+    if (!lift) {
+        return rgb;
+    }
+    const [h, s, l] = rgbToHsl(...rgb);
+    return hslToRgb(h, s, liftL(l));
+}
+
 function mapRgb(r: number, g: number, b: number, mode: Mode): [number, number, number] {
+    const out = mapRgbBase(r, g, b, mode);
+    // only surfaces we darkened get lifted: text and data colours we kept stay as they are
+    if (mode === 'text' || (out[0] === r && out[1] === g && out[2] === b)) {
+        return out;
+    }
+    return liftRgb(out);
+}
+
+function mapRgbBase(r: number, g: number, b: number, mode: Mode): [number, number, number] {
     const exact = EXACT[`${r},${g},${b}`];
     if (exact && mode !== 'text') return exact;
     const [h, s, l] = rgbToHsl(r, g, b);
     if (s < 0.2) {
+        // light text already sits on a dark/coloured surface (e.g. Airgram isotherm labels): keep it
+        if (mode === 'text' && l > 0.75) {
+            return [r, g, b];
+        }
         // neutral: invert; text is compressed into the readable 0.67–0.92 range
         const nl = mode === 'text' ? Math.min(0.92, 0.5 + (1 - l) * 0.42) : Math.min(0.92, Math.max(0.1, 1.04 - l));
         return hslToRgb(h, s, nl);
@@ -190,7 +223,7 @@ const rawStyle = {
     fillStyle: new WeakMap<CanvasRenderingContext2D, Raw>(),
     strokeStyle: new WeakMap<CanvasRenderingContext2D, Raw>(),
 };
-const imageCache = new WeakMap<object, HTMLCanvasElement>();
+let imageCache = new WeakMap<object, HTMLCanvasElement>();
 
 const isTarget = (ctx: CanvasRenderingContext2D) =>
     enabled && !!(ctx.canvas as HTMLCanvasElement | undefined)?.classList?.contains(CANVAS_CLASS);
@@ -220,15 +253,18 @@ function darkenSource(src: CanvasImageSource): CanvasImageSource {
 
 /**
  * Meteogram labels get a halo: the text is drawn ~8× at small offsets in translucent white
- * before the real colour. As text that white would turn light grey and smear the label, so a
- * translucent near-white text fill becomes a dark halo instead.
+ * (#ffffff95, ~58 % alpha) before the real colour. As text that white would turn light grey and
+ * smear the label, so a faint near-white text fill becomes a dark halo instead.
+ * Airgram isotherm labels are real white text at 80 % (rgba(255,255,255,0.8)) drawn once, so
+ * only clearly faint white counts as halo; anything more opaque stays light text.
  */
+const HALO_MAX_ALPHA = 0.7;
 const haloCache = new Map<string, string>();
 function textOrHalo(raw: string): string {
     let out = haloCache.get(raw);
     if (out === undefined) {
         const p = parse(raw);
-        const isHalo = !!p && p[3] > 0 && p[3] < 1 && Math.min(p[0], p[1], p[2]) > 215
+        const isHalo = !!p && p[3] > 0 && p[3] < HALO_MAX_ALPHA && Math.min(p[0], p[1], p[2]) > 215
             && Math.max(p[0], p[1], p[2]) - Math.min(p[0], p[1], p[2]) < 25;
         out = isHalo ? `rgba(14, 16, 20, ${+Math.min(1, p![3] * 1.4).toFixed(3)})` : mapCss(raw, true);
         haloCache.set(raw, out);
@@ -336,7 +372,8 @@ function calmGradient(bi: string): { bi: string; dark: boolean } | null {
         if (!p) return c;
         const l = rgbToHsl(p[0], p[1], p[2])[2];
         const t = Math.min(1, Math.max(0, (l - 0.72) / 0.23));
-        const rgb = [0, 1, 2].map(i => Math.round(p[i] + (SLATE[i] - p[i]) * t)) as [number, number, number];
+        const slate = liftRgb(SLATE);
+        const rgb = [0, 1, 2].map(i => Math.round(p[i] + (slate[i] - p[i]) * t)) as [number, number, number];
         stops.push(rgb);
         if (t === 0) return c;
         changed = true;
@@ -618,7 +655,8 @@ function onMutations(muts: MutationRecord[]) {
 // of the canvas bands (temperature curve, rain). Data cells (inline background) keep
 // their dark text and get no halo.
 const STYLE_ID = 'forecast-dark-style';
-const CSS = `
+const PANEL: [number, number, number] = [18, 20, 24]; // Compare panel, darker than the cards
+const styleCss = (panel = `rgb(${liftRgb(PANEL).join(', ')})`) => `
 body.forecast-dark ${SCOPE} .forecast-table__table td:not([data-fd-data]),
 body.forecast-dark ${SCOPE} .legend-left {
     text-shadow: 0 0 2px rgba(10, 12, 16, 0.95), 0 0 6px rgba(10, 12, 16, 0.7);
@@ -633,10 +671,10 @@ body.forecast-dark ${SCOPE} [data-fd-data] {
 /* Compare: a darker panel, so the cards read as raised surfaces, not holes
    (the variable also feeds the cards' rounded-corner pseudo-elements) */
 body.forecast-dark #plugin-multimodel {
-    --color-background-primary: #121418;
+    --color-background-primary: ${panel};
 }
 body.forecast-dark #plugin-multimodel .plugin__content {
-    background-color: #121418 !important;
+    background-color: ${panel} !important;
 }
 /* provider logos: one quiet monochrome tone instead of grey text next to grey discs */
 body.forecast-dark #plugin-multimodel .model-box a img {
@@ -697,7 +735,7 @@ function syncStyle() {
         el.id = STYLE_ID;
         document.head.appendChild(el);
     }
-    el.textContent = CSS + '\n' + stateRulesCss() + pseudoCss;
+    el.textContent = styleCss() + '\n' + stateRulesCss() + pseudoCss;
     sheetsSeen = document.styleSheets.length;
 }
 
@@ -754,13 +792,71 @@ export function setDarkForecast(on: boolean) {
 
 const turnOff = () => setDarkForecast(false);
 
+/** Forget everything mapped with the previous darkness, so it is recomputed with the new one. */
+function resetMapped() {
+    cssCache.clear();
+    pixelCache.clear();
+    haloCache.clear();
+    imageCache = new WeakMap();
+    pseudoRules.clear();
+    pseudoCss = '';
+    sheetsSeen = -1;
+}
+
+/**
+ * Colour as the dark theme would draw it at the given darkness, without touching the live
+ * state or caches. Used by the panel preview while the slider moves.
+ */
+export function previewColor(css: string, mode: Mode, darkness: number): string {
+    const p = parse(css);
+    if (!p) {
+        return css;
+    }
+    const saved = lift;
+    lift = (1 - Math.min(100, Math.max(0, darkness)) / 100) * MAX_LIFT;
+    const [r, g, b] = mapRgb(p[0], p[1], p[2], mode);
+    lift = saved;
+    return `rgb(${r}, ${g}, ${b})`;
+}
+
+/** @param darkness 0 (softest) … 100 (deepest, default) */
+export function setDarkness(darkness: number) {
+    const next = (1 - Math.min(100, Math.max(0, darkness)) / 100) * MAX_LIFT;
+    if (next === lift) {
+        return;
+    }
+    lift = next;
+    resetMapped();
+    if (!enabled) {
+        return;
+    }
+    const mains = Array.from(document.querySelectorAll(DOM_ROOT));
+    mains.forEach(unmapTree);
+    syncStyle();
+    if (mains.length) {
+        remapTree(...mains);
+    }
+    redrawForecast();
+}
+
 export const isDarkForecast = () => enabled;
 
 /* ------------------------------------------------------------- persistence */
 
 const KEY = 'windy-plugin-darkmode-forecast:on';
+const DARKNESS_KEY = 'windy-plugin-darkmode-forecast:darkness';
 
 export const savedPreference = () => localStorage.getItem(KEY) !== '0';
+
+export function savedDarkness(): number {
+    const v = Number(localStorage.getItem(DARKNESS_KEY));
+    return localStorage.getItem(DARKNESS_KEY) !== null && Number.isFinite(v) ? v : 100;
+}
+
+export function saveDarkness(darkness: number) {
+    localStorage.setItem(DARKNESS_KEY, String(darkness));
+    setDarkness(darkness);
+}
 
 export function saveAndApply(on: boolean) {
     localStorage.setItem(KEY, on ? '1' : '0');
@@ -768,4 +864,5 @@ export function saveAndApply(on: boolean) {
 }
 
 // Apply as soon as the plugin code loads (also takes over from an older copy after a reload).
+setDarkness(savedDarkness());
 setDarkForecast(savedPreference());
